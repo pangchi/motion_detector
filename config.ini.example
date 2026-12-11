@@ -1,0 +1,33 @@
+; Copy this file to config.ini and fill in your values.
+; install.sh does this for you on a Raspberry Pi.
+; config.ini is git-ignored: settings changed in the web UI are saved there.
+
+[telegram]
+bot_token = YOUR_BOT_TOKEN
+chat_id = YOUR_CHAT_ID
+alerts_enabled = false
+
+[camera]
+width = 640
+height = 480
+fps = 20
+; 0, 90, 180 or 270
+rotation = 0
+
+[storage]
+recordings_path = recordings
+; oldest recordings are deleted when disk usage goes above this
+max_usage_percent = 80
+
+[motion]
+; seconds
+recording_duration = 30
+; binary threshold (1-255)
+threshold = 25
+; minimum contour area in pixels
+min_area = 500
+; motion zone, normalised 0.0-1.0 (set it by drawing in the web UI)
+zone_x = 0.0
+zone_y = 0.0
+zone_w = 1.0
+zone_h = 1.0

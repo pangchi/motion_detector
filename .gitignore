@@ -1,0 +1,8 @@
+# Recorded clips
+recordings/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

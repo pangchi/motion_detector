@@ -19,7 +19,7 @@ class MotionDetector:
         self.config = configparser.ConfigParser()
         self.config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.ini')
         if not os.path.exists(self.config_path):
-            raise FileNotFoundError("config.ini not found. Please create it based on config_template.ini")
+            raise FileNotFoundError("config.ini not found. Copy config.ini.example to config.ini (or run install.sh on a Raspberry Pi)")
         self.config.read(self.config_path)
         
         # Configuration

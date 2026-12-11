@@ -17,7 +17,49 @@ A Python-based motion detection system that uses your webcam to detect movement,
 
 ---
 
-## Requirements
+## Quick install on a Raspberry Pi
+
+On Raspberry Pi OS (Bookworm or later) with a USB webcam plugged in:
+
+```bash
+git clone https://github.com/pangchi/motion_detector.git
+cd motion_detector
+sudo ./install.sh
+```
+
+The installer:
+
+- installs Python, OpenCV, Flask, NumPy and Requests from the Raspberry Pi OS packages (no slow `pip` build, no "externally managed environment" error)
+- adds your user to the `video` group so it can use the camera
+- creates `config.ini` from `config.ini.example` and asks for your Telegram bot token and chat ID (press Enter to skip; you can set them later at `/telegram`)
+- installs and starts a `motion-detector` systemd service that runs as your user, starts at boot and restarts if it crashes
+- prints the web UI address when it's done
+
+It is safe to run again (for example after `git pull`): an existing `config.ini` is never overwritten.
+
+| Option | What it does |
+|---|---|
+| `--token TOKEN --chat-id ID` | Set Telegram details without prompting |
+| `-y`, `--no-prompt` | Don't prompt; leave Telegram unset |
+| `--user NAME` | Run the service as a different user |
+| `--with-hostname` | Also install `hostname-manager.service`, which sets the hostname to `motiondetector-XXXX` from the last 4 digits of the wlan0 MAC (the Pi reboots once if the name changes) |
+| `--uninstall` | Stop and remove the services; code, `config.ini` and recordings are kept |
+
+Useful commands afterwards:
+
+```bash
+systemctl status motion-detector       # is it running?
+journalctl -u motion-detector -f       # live logs (shows the port it picked)
+sudo systemctl restart motion-detector # after editing config.ini
+```
+
+> **Camera note:** the app opens camera index `0` through V4L2, so a USB webcam is the simplest option. A Raspberry Pi ribbon camera on Bookworm uses libcamera and does not appear as a standard V4L2 device at index 0 without extra setup.
+
+---
+
+## Manual install (any platform)
+
+### Requirements
 
 - Python 3.8+
 - A webcam accessible at device index `0`
@@ -31,9 +73,9 @@ pip install opencv-python flask requests numpy
 
 ---
 
-## Configuration
+### Configuration
 
-Copy `config_template.ini` to `config.ini` and fill in your values:
+Copy `config.ini.example` to `config.ini` and fill in your values (`install.sh` does this for you on a Pi):
 
 ```ini
 [telegram]
@@ -61,11 +103,11 @@ zone_w = 1.0
 zone_h = 1.0
 ```
 
-> **Note:** `config.ini` is required at startup. The application will raise a `FileNotFoundError` if it is missing.
+> **Note:** `config.ini` is required at startup. The application will raise a `FileNotFoundError` if it is missing. It holds your bot token and is rewritten whenever you change settings in the web UI.
 
 ---
 
-## Usage
+### Usage
 
 ```bash
 python app.py
@@ -78,6 +120,25 @@ Open the web interface in your browser:
 ```
 http://<your-ip>:<port>
 ```
+
+---
+
+## Remote recordings client
+
+`remote_download/remote_download.pyw` is a small desktop app (Tkinter) for browsing and downloading recordings from another computer on the network.
+
+```bash
+pip install requests
+python remote_download/remote_download.pyw   # on Windows, double-click it
+```
+
+Type the Pi's IP address and click **Connect**. Leave the port blank and it scans ports 5000–5100 to find the server. Select one or more recordings and download them to a folder of your choice. It uses the `/api/recordings` and `/download/<filename>` endpoints below.
+
+---
+
+## Hostname manager
+
+`hostname_manager.py` sets a Raspberry Pi's hostname to `motiondetector-` plus the last 4 hex digits of the `wlan0` MAC address, so several Pis on one network are easy to tell apart. It reboots only if the name changed, and a guard file prevents reboot loops. Install it as a boot service with `sudo ./install.sh --with-hostname`, or run it once by hand with `sudo python3 hostname_manager.py`.
 
 ---
 
@@ -133,13 +194,19 @@ All API endpoints return JSON unless otherwise noted.
 
 ```
 .
-├── app.py
-├── config.ini              # Your local config (not committed)
-├── config_template.ini     # Template to copy from
-├── recordings/             # Auto-created; stores .mp4 files
-└── templates/
-    ├── index.html
-    └── telegram.html
+├── app.py                  # Flask server + motion detection
+├── hostname_manager.py     # Optional: MAC-based hostname for Raspberry Pi
+├── install.sh              # Raspberry Pi installer (systemd service)
+├── config.ini.example      # Template to copy from
+├── config.ini              # Your local config
+├── recordings/             # Auto-created; stores .mp4 files (git-ignored)
+├── remote_download/
+│   └── remote_download.pyw # Desktop client for downloading recordings
+├── templates/
+│   ├── index.html
+│   └── telegram.html
+├── README.md
+└── CHANGELOG.md
 ```
 
 ---
