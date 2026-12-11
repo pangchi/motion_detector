@@ -103,7 +103,7 @@ zone_w = 1.0
 zone_h = 1.0
 ```
 
-> **Note:** `config.ini` is required at startup. The application will raise a `FileNotFoundError` if it is missing. It holds your bot token and is rewritten whenever you change settings in the web UI.
+> **Note:** `config.ini` is required at startup. The application will raise a `FileNotFoundError` if it is missing. It is git-ignored because it holds your bot token and is rewritten whenever you change settings in the web UI.
 
 ---
 
@@ -198,7 +198,7 @@ All API endpoints return JSON unless otherwise noted.
 ├── hostname_manager.py     # Optional: MAC-based hostname for Raspberry Pi
 ├── install.sh              # Raspberry Pi installer (systemd service)
 ├── config.ini.example      # Template to copy from
-├── config.ini              # Your local config
+├── config.ini              # Your local config (git-ignored)
 ├── recordings/             # Auto-created; stores .mp4 files (git-ignored)
 ├── remote_download/
 │   └── remote_download.pyw # Desktop client for downloading recordings

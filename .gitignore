@@ -1,3 +1,6 @@
+# Local settings (copy from config.ini.example)
+config.ini
+
 # Recorded clips
 recordings/
 

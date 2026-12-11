@@ -2,7 +2,13 @@
 
 All notable changes to this project are recorded here.
 
-## [Unreleased] - 2026-12-11
+## [Unreleased] - 2026-12-11 (2)
+
+### Changed
+- `config.ini` is no longer tracked in git and is now git-ignored. Copy it from
+  `config.ini.example`, or let `install.sh` create it.
+
+## 2026-12-11
 
 ### Added
 - `install.sh`: one-command Raspberry Pi installer. Installs dependencies from
