@@ -1,6 +1,8 @@
 import cv2
 import os
+import re
 import threading
+from collections import deque
 import time
 import shutil
 import socket
@@ -9,19 +11,386 @@ import requests
 from datetime import datetime
 from flask import Flask, render_template, Response, jsonify, request, send_from_directory
 import numpy as np
-import platform
+
+from sources import (SLOTS, SOURCE_TYPES, describe_source, list_video_devices,
+                     open_source, sections, slot_enabled, source_settings)
 
 app = Flask(__name__)
+
+RECORDING_MODES = ('async', 'sync')
+
+
+class SourceChannel:
+    """
+    One video source (USB camera or VNC screen) with its own capture,
+    reconnect watchdog, motion zone, rotation, motion detection and recorder.
+
+    Source 1 keeps the original config keys ([camera], [vnc], zone in [motion]);
+    source 2 uses [camera2] / [vnc2] with the zone stored in [camera2].
+    """
+
+    def __init__(self, detector, slot):
+        self.detector = detector
+        self.config = detector.config
+        self.slot = slot
+        self.cam_section, self.vnc_section = sections(slot)
+        self.zone_section = 'motion' if slot == 1 else self.cam_section
+
+        self.motion_zone = {
+            k: float(self.config.get(self.zone_section, f'zone_{k}',
+                                     fallback='1.0' if k in 'wh' else '0.0'))
+            for k in ('x', 'y', 'w', 'h')
+        }
+        self.rotation = int(self.config.get(self.cam_section, 'rotation', fallback='0'))
+        self._update_frame_size()
+
+        self.background_subtractor = cv2.createBackgroundSubtractorMOG2()
+        self._bg_lock = threading.Lock()
+        self.is_recording = False
+        self._rec_lock = threading.Lock()
+        self.last_motion_time = 0
+        self.recording_end_time = 0          # time last recording finished
+        self._post_rec_freeze = 3.0          # seconds to freeze BG learning after recording
+        self._motion_frame_count = 0         # consecutive frames with motion
+        self._MOTION_DEBOUNCE = 3            # frames required before triggering record
+        # Screens update in bursts, so motion frames are not always consecutive:
+        # for VNC, 3 motion frames among the last 6 reads count as motion.
+        self._screen_window = deque(maxlen=6)
+        self.motion_now = False              # latest result, shown on the live view
+
+        self.camera = None
+        self.camera_ready = False
+        self.source_error = None
+        self.screen_source = False           # True for VNC (affects motion filtering)
+        self._read_fail_count = 0
+        self._READ_FAIL_THRESHOLD = 10       # consecutive failures before declaring disconnect
+        self._disconnect_lock = threading.Lock()
+        self._camera_lock = threading.Lock() # guards open / read / release
+        self._watchdog_running = False
+
+        if self.enabled:
+            self._open_camera()
+
+        threading.Thread(target=self._motion_loop, daemon=True,
+                         name=f'motion-src{slot}').start()
+
+    # ------------------------------------------------------------------
+    # Properties / labels
+    # ------------------------------------------------------------------
+
+    @property
+    def enabled(self):
+        return slot_enabled(self.config, self.slot)
+
+    def source_label(self):
+        return describe_source(self.config, self.slot)
+
+    def full_label(self):
+        return f"Source {self.slot}: {self.source_label()}"
+
+    def _update_frame_size(self):
+        w = int(self.config['camera']['width'])
+        h = int(self.config['camera']['height'])
+        if self.rotation in (90, 270):
+            w, h = h, w
+        self.frame_width, self.frame_height = w, h
+
+    def status(self):
+        return {
+            'slot': self.slot,
+            'enabled': self.enabled,
+            'camera_ready': self.camera_ready,
+            'source': self.source_label(),
+            'source_error': self.source_error if self.enabled else None,
+            'is_recording': self.is_recording,
+            'motion_zone': self.motion_zone,
+            'rotation': self.rotation,
+        }
+
+    # ------------------------------------------------------------------
+    # Open / watchdog / disconnect
+    # ------------------------------------------------------------------
+
+    def _open_camera(self):
+        """Open this slot's configured source. Returns True on success."""
+        cap, err = open_source(self.config, self.slot)
+        with self._camera_lock:
+            if self.camera is not None:
+                self.camera.release()
+                self.camera = None
+            if cap is None:
+                self.camera_ready = False
+                if err != self.source_error:
+                    print(f"Source {self.slot} unavailable: {err}")
+                self.source_error = err
+                return False
+            self.camera = cap
+            self.source_error = None
+            self.screen_source = source_settings(self.config, self.slot)['source'] == 'vnc'
+            self.camera_ready = True
+            self._read_fail_count = 0
+            # Fresh BG model so reconnect doesn't trigger a false detection
+            with self._bg_lock:
+                self.background_subtractor = cv2.createBackgroundSubtractorMOG2()
+            self._motion_frame_count = 0
+            self.recording_end_time = time.time()  # enforce post-rec freeze on reconnect
+            print(f"Source {self.slot} opened: {self.source_label()}")
+            return True
+
+    def close(self):
+        with self._camera_lock:
+            self.camera_ready = False
+            if self.camera is not None:
+                self.camera.release()
+                self.camera = None
+        self.source_error = None
+
+    def start_watchdog(self):
+        """Poll every 5 s until the source is available, then send a restored alert."""
+        if self._watchdog_running:
+            return
+        self._watchdog_running = True
+
+        def watchdog():
+            print(f"Source {self.slot} watchdog started – polling…")
+            try:
+                while not self.camera_ready and self.enabled:
+                    time.sleep(5)
+                    if not self.enabled:
+                        break
+                    if self.camera_ready or self._open_camera():
+                        break
+            finally:
+                self._watchdog_running = False
+            if self.camera_ready:
+                print(f"Source {self.slot} reconnected.")
+                self.detector.send_status_message(f"✅ Source connected: {self.full_label()}")
+        threading.Thread(target=watchdog, daemon=True).start()
+
+    def reconfigure(self):
+        """Reopen after settings changed. Returns (ok, error)."""
+        with self._disconnect_lock:
+            if not self.enabled:
+                self.close()
+                return True, None
+            ok = self._open_camera()
+        if not ok:
+            self.start_watchdog()
+        return ok, self.source_error
+
+    def _handle_disconnect(self):
+        """Called once when a live source stops responding."""
+        if not self.camera_ready:
+            return  # already handled, avoid duplicate alerts
+        with self._camera_lock:
+            self.camera_ready = False
+            if self.camera is not None:
+                self.camera.release()
+                self.camera = None
+        print(f"Source {self.slot} disconnected.")
+        self.detector.send_status_message(
+            f"🔌 Source lost: {self.full_label()}\nWaiting for it to come back…")
+        self.start_watchdog()
+
+    # ------------------------------------------------------------------
+    # Frames / motion
+    # ------------------------------------------------------------------
+
+    def _rotate_frame(self, frame):
+        if self.rotation == 90:
+            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        elif self.rotation == 180:
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        elif self.rotation == 270:
+            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return frame
+
+    def get_frame(self):
+        with self._camera_lock:
+            cam = self.camera
+            if not self.camera_ready or cam is None:
+                return None
+            ret, frame = cam.read()
+        if not ret or frame is None:
+            self._read_fail_count += 1
+            if self._read_fail_count >= self._READ_FAIL_THRESHOLD:
+                with self._disconnect_lock:
+                    if self.camera_ready:  # recheck inside lock
+                        self._handle_disconnect()
+            return None
+        self._read_fail_count = 0  # reset on any successful read
+        return self._rotate_frame(frame)
+
+    def zone_pixels(self, frame):
+        h, w = frame.shape[:2]
+        zx = max(0, min(int(self.motion_zone['x'] * w), w - 1))
+        zy = max(0, min(int(self.motion_zone['y'] * h), h - 1))
+        zw = max(1, min(int(self.motion_zone['w'] * w), w - zx))
+        zh = max(1, min(int(self.motion_zone['h'] * h), h - zy))
+        return zx, zy, zw, zh
+
+    def detect_motion(self, frame):
+        zx, zy, zw, zh = self.zone_pixels(frame)
+        roi = frame[zy:zy + zh, zx:zx + zw]
+        # Freeze background learning while recording OR during post-recording cool-down
+        freeze = self.is_recording or (time.time() - self.recording_end_time < self._post_rec_freeze)
+        learning_rate = 0 if freeze else 0.05
+        with self._bg_lock:
+            if self.background_subtractor is None:
+                return False
+            fg_mask = self.background_subtractor.apply(roi, learningRate=learning_rate)
+        _, fg_mask = cv2.threshold(fg_mask, self.detector.threshold, 255, cv2.THRESH_BINARY)
+        if self.screen_source:
+            # A screen has no sensor noise, but changes are thin (text, lines):
+            # join nearby changed pixels into blobs instead of eroding them away.
+            fg_mask = cv2.dilate(fg_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
+        else:
+            fg_mask = cv2.morphologyEx(
+                fg_mask,
+                cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            )
+        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        return any(cv2.contourArea(c) > self.detector.min_area for c in contours)
+
+    def _motion_loop(self):
+        while True:
+            if not self.enabled or not self.camera_ready:
+                self._motion_frame_count = 0
+                self.motion_now = False
+                time.sleep(1)
+                continue
+            frame = self.get_frame()
+            if frame is not None:
+                motion = self.detect_motion(frame)
+                self.motion_now = motion
+                if self.is_recording:
+                    triggered = False
+                    self._motion_frame_count = 0
+                    self._screen_window.clear()
+                elif self.screen_source:
+                    self._screen_window.append(motion)
+                    triggered = sum(self._screen_window) >= self._MOTION_DEBOUNCE
+                else:
+                    self._motion_frame_count = self._motion_frame_count + 1 if motion else 0
+                    triggered = self._motion_frame_count >= self._MOTION_DEBOUNCE
+                if triggered:
+                    now = time.time()
+                    if now - self.last_motion_time > 5:
+                        self._motion_frame_count = 0
+                        self._screen_window.clear()
+                        self.last_motion_time = now
+                        self.detector.on_motion(self)
+            time.sleep(0.1)
+
+    def reset_background(self):
+        with self._bg_lock:
+            self.background_subtractor = cv2.createBackgroundSubtractorMOG2()
+        self._motion_frame_count = 0
+        self._screen_window.clear()
+
+    # ------------------------------------------------------------------
+    # Recording
+    # ------------------------------------------------------------------
+
+    def try_begin_recording(self):
+        """Reserve this channel for a recording. False if it is busy or offline."""
+        with self._rec_lock:
+            if self.is_recording or not self.camera_ready:
+                return False
+            self.is_recording = True
+            return True
+
+    def record(self, filename):
+        """Record one clip to filename. The caller must have reserved the channel."""
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        fps = int(self.config['camera']['fps'])
+        width, height = self.frame_width, self.frame_height
+        out = cv2.VideoWriter(filename, fourcc, fps, (width, height))
+        start_time = time.time()
+        frames = 0
+        print(f"Recording started (source {self.slot}): {filename}")
+        try:
+            while time.time() - start_time < self.detector.recording_duration:
+                t0 = time.time()
+                frame = self.get_frame()
+                if frame is not None and frame.shape[1::-1] == (width, height):
+                    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    cv2.putText(frame, ts, (10, height - 40),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+                    out.write(frame)
+                    frames += 1
+                elapsed = time.time() - t0
+                time.sleep(max(0, (1.0 / fps) - elapsed))
+        finally:
+            out.release()
+            self.recording_end_time = time.time()
+            # Fresh background model so stale state doesn't trigger immediately
+            self.reset_background()
+            self.is_recording = False
+        print(f"Recording completed (source {self.slot}, {frames} frames): {filename}")
+        return frames
+
+    # ------------------------------------------------------------------
+    # Live view
+    # ------------------------------------------------------------------
+
+    def annotated_jpeg(self, quality=65):
+        frame = self.get_frame()
+        if frame is None:
+            return None
+        fh, fw = frame.shape[:2]
+        zx, zy, zw, zh = self.zone_pixels(frame)
+        cv2.rectangle(frame, (zx, zy), (zx + zw, zy + zh), (255, 165, 0), 2)
+
+        status = "RECORDING" if self.is_recording else "MONITORING"
+        color = (0, 0, 255) if self.is_recording else (0, 255, 0)
+        cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
+        if self.detector.dual:
+            cv2.putText(frame, f"SRC {self.slot}", (fw - 90, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+        if self.motion_now:
+            cv2.putText(frame, "MOTION DETECTED", (10, 70),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+
+        alerts = self.detector.alerts_enabled
+        cv2.putText(frame, "ALERTS: ON" if alerts else "ALERTS: OFF", (10, fh - 15),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 100) if alerts else (0, 100, 255), 2)
+
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cv2.putText(frame, timestamp, (10, fh - 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+        ret, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        return buffer.tobytes() if ret else None
+
+    def generate_frames(self):
+        while True:
+            frame_bytes = self.annotated_jpeg(65)
+            if frame_bytes is None:
+                time.sleep(0.1)
+                continue
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n'
+                   b'Content-Length: ' + str(len(frame_bytes)).encode() + b'\r\n'
+                   b'\r\n' +
+                   frame_bytes +
+                   b'\r\n')
+            time.sleep(0.05)
+
 
 class MotionDetector:
     def __init__(self):
 
-        self.config = configparser.ConfigParser()
+        # No '%' interpolation, so passwords and tokens may contain '%'
+        self.config = configparser.ConfigParser(interpolation=None)
         self.config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.ini')
         if not os.path.exists(self.config_path):
             raise FileNotFoundError("config.ini not found. Copy config.ini.example to config.ini (or run install.sh on a Raspberry Pi)")
         self.config.read(self.config_path)
-        
+        self._config_lock = threading.Lock()
+
         # Configuration
         self.bot_token = self.config['telegram']['bot_token']
         self.chat_id = self.config['telegram']['chat_id']
@@ -30,103 +399,95 @@ class MotionDetector:
         self.recording_duration = int(self.config['motion']['recording_duration'])
         self.threshold = int(self.config['motion']['threshold'])
         self.min_area = int(self.config['motion']['min_area'])
+        mode = self.config.get('motion', 'recording_mode', fallback='async').strip().lower()
+        self.recording_mode = mode if mode in RECORDING_MODES else 'async'
+        self._sync_lock = threading.Lock()
 
         # Telegram alert toggle (persisted in config)
         alerts_val = self.config.get('telegram', 'alerts_enabled', fallback='true')
         self.alerts_enabled = alerts_val.strip().lower() == 'true'
 
-        # Motion zone: normalised floats 0.0–1.0 (x, y, w, h)
-        self.motion_zone = {
-            'x': float(self.config.get('motion', 'zone_x', fallback='0.0')),
-            'y': float(self.config.get('motion', 'zone_y', fallback='0.0')),
-            'w': float(self.config.get('motion', 'zone_w', fallback='1.0')),
-            'h': float(self.config.get('motion', 'zone_h', fallback='1.0')),
-        }
-        self.rotation = int(self.config.get('camera', 'rotation', fallback='0'))
-
-        self.frame_width  = int(self.config['camera']['width'])
-        self.frame_height = int(self.config['camera']['height'])
-
-        if self.rotation in (90, 270):
-            self.frame_width, self.frame_height = self.frame_height, self.frame_width
-
-        # Motion detection variables
-        self.background_subtractor = cv2.createBackgroundSubtractorMOG2()
-        self.is_recording = False
-        self.last_motion_time = 0
-        self.recording_end_time = 0          # time last recording finished
-        self._post_rec_freeze = 3.0          # seconds to freeze BG learning after recording
-        self._motion_frame_count = 0         # consecutive frames with motion
-        self._MOTION_DEBOUNCE = 3            # frames required before triggering record
-
         # Runtime port (set by __main__ after find_free_port())
         self.port = None
 
-        # Camera state
-        self.camera = None
-        self.camera_ready = False
-        self._read_fail_count = 0
-        self._READ_FAIL_THRESHOLD = 10  # consecutive failures before declaring disconnect
-        self._disconnect_lock = threading.Lock()
-        self._open_camera()  # attempt initial open; sets camera_ready
-
         os.makedirs(self.recordings_path, exist_ok=True)
-        
-        self.start_motion_detection()
+
+        self.channels = {slot: SourceChannel(self, slot) for slot in SLOTS}
+
         self.start_storage_monitor()
 
     # ------------------------------------------------------------------
-    # Camera open / watchdog
+    # Channels
     # ------------------------------------------------------------------
 
-    def _open_camera(self):
-        """Try to open the camera. Returns True on success."""
-        cap = None
-        if platform.system() == "Windows":
-            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-        elif platform.system() == "Darwin":
-            cap = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
-        else:
-            cap = cv2.VideoCapture(0, cv2.CAP_V4L2)
+    def channel(self, slot):
+        return self.channels.get(slot)
 
-        if cap and cap.isOpened():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.config['camera']['width']))
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.config['camera']['height']))
-            cap.set(cv2.CAP_PROP_FPS, int(self.config['camera']['fps']))
-            if self.camera is not None:
-                self.camera.release()
-            self.camera = cap
-            self.camera_ready = True
-            self._read_fail_count = 0
-            # Fresh BG model so reconnect doesn't trigger a false detection
-            self.background_subtractor = cv2.createBackgroundSubtractorMOG2()
-            self._motion_frame_count = 0
-            self.recording_end_time = time.time()  # enforce post-rec freeze on reconnect
-            return True
-        else:
-            if cap:
-                cap.release()
-            self.camera_ready = False
-            return False
+    @property
+    def dual(self):
+        """True when source 2 is switched on."""
+        return self.channels[2].enabled
 
-    def _start_camera_watchdog(self):
-        """Poll every 5 s until a camera becomes available, then send a restored alert."""
-        def watchdog():
-            ip = self.get_local_ip()
-            print("Camera watchdog started – polling for camera…")
-            while not self.camera_ready:
-                time.sleep(5)
-                if self._open_camera():
-                    print("Camera reconnected.")
-                    port = self.port or 5000
-                    self.send_telegram_message(
-                        f"✅ Camera reconnected!\n"
-                        f"Host: {self.get_hostname()}\n"
-                        f"IP: {ip}\n"
-                        f"Web Interface: http://{ip}:{port}",
-                        override=True
-                    )
-        threading.Thread(target=watchdog, daemon=True).start()
+    def active_channels(self):
+        return [c for c in self.channels.values() if c.enabled]
+
+    @property
+    def is_recording(self):
+        return any(c.is_recording for c in self.channels.values())
+
+    def _clip_path(self, timestamp, channel):
+        # Single source: unchanged names. Two sources: _src1 / _src2 suffix.
+        suffix = f"_src{channel.slot}" if self.dual else ""
+        return os.path.join(self.recordings_path, f"motion_{timestamp}{suffix}.mp4")
+
+    def on_motion(self, channel):
+        """Motion confirmed on a channel: start recording(s) per recording_mode."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        if self.recording_mode == 'sync' and self.dual:
+            # Synchronous: one trigger records every active source together.
+            with self._sync_lock:
+                if any(c.is_recording for c in self.active_channels()):
+                    return
+                targets = [c for c in self.active_channels() if c.try_begin_recording()]
+            if not targets:
+                return
+
+            def run_sync():
+                results = {}
+                threads = []
+                for c in targets:
+                    path = self._clip_path(timestamp, c)
+                    t = threading.Thread(target=lambda c=c, p=path: results.__setitem__(c.slot, c.record(p)),
+                                         daemon=True)
+                    t.start()
+                    threads.append(t)
+                for t in threads:
+                    t.join()
+                saved = ", ".join(f"source {s}" for s in sorted(results) if results[s])
+                missing = [c.slot for c in self.active_channels() if c.slot not in results]
+                msg = (f"📹 Motion on {channel.full_label()}\n"
+                       f"Recorded together ({saved or 'nothing saved'}): {timestamp}")
+                if missing:
+                    msg += "\nNot recorded (offline): " + ", ".join(f"source {s}" for s in missing)
+                self.send_telegram_message(msg)
+            threading.Thread(target=run_sync, daemon=True).start()
+            return
+
+        # Asynchronous: each source records on its own motion only.
+        if not channel.try_begin_recording():
+            return
+
+        def run_async():
+            frames = channel.record(self._clip_path(timestamp, channel))
+            if not frames:
+                return
+            if self.dual:
+                self.send_telegram_message(
+                    f"📹 Motion on {channel.full_label()}\nRecording saved: {timestamp}")
+            else:
+                self.send_telegram_message(f"📹 Motion detected! Recording saved: {timestamp}")
+        threading.Thread(target=run_async, daemon=True).start()
 
     # ------------------------------------------------------------------
     # Config persistence helpers
@@ -138,17 +499,16 @@ class MotionDetector:
 
     def save_config(self):
         """Write current in-memory config back to config.ini."""
-        with open(self.config_path, 'w') as f:
-            self.config.write(f)
+        with self._config_lock:
+            with open(self.config_path, 'w') as f:
+                self.config.write(f)
 
-    def save_motion_zone(self, x, y, w, h):
-        """Persist normalised motion zone to config.ini."""
-        self.motion_zone = {'x': x, 'y': y, 'w': w, 'h': h}
-        self._ensure_section('motion')
-        self.config.set('motion', 'zone_x', str(x))
-        self.config.set('motion', 'zone_y', str(y))
-        self.config.set('motion', 'zone_w', str(w))
-        self.config.set('motion', 'zone_h', str(h))
+    def save_motion_zone(self, channel, x, y, w, h):
+        """Persist a source's normalised motion zone to config.ini."""
+        channel.motion_zone = {'x': x, 'y': y, 'w': w, 'h': h}
+        self._ensure_section(channel.zone_section)
+        for k, v in channel.motion_zone.items():
+            self.config.set(channel.zone_section, f'zone_{k}', str(v))
         self.save_config()
 
     def save_alerts_enabled(self, enabled: bool):
@@ -157,6 +517,30 @@ class MotionDetector:
         self._ensure_section('telegram')
         self.config.set('telegram', 'alerts_enabled', 'true' if enabled else 'false')
         self.save_config()
+
+    def set_recording_mode(self, mode):
+        self.recording_mode = mode
+        self._ensure_section('motion')
+        self.config.set('motion', 'recording_mode', mode)
+
+    def update_source(self, slot, settings):
+        """Apply new settings for one source slot, save them and reopen it."""
+        cam, vnc = sections(slot)
+        self._ensure_section(cam)
+        self._ensure_section(vnc)
+        for key, (section, option) in {
+            'enabled': (cam, 'enabled'),
+            'source': (cam, 'source'), 'device': (cam, 'device'),
+            'vnc_host': (vnc, 'host'), 'vnc_port': (vnc, 'port'),
+            'vnc_password': (vnc, 'password'), 'vnc_fps': (vnc, 'fps'),
+        }.items():
+            if key in settings:
+                val = settings[key]
+                if isinstance(val, bool):
+                    val = 'true' if val else 'false'
+                self.config.set(section, option, str(val))
+        self.save_config()
+        return self.channels[slot].reconfigure()
 
     # ------------------------------------------------------------------
     # Utility
@@ -171,7 +555,7 @@ class MotionDetector:
             return ip
         except:
             return "Unable to get IP"
-        
+
     def get_hostname(self):
         try:
             return socket.gethostname()
@@ -187,162 +571,46 @@ class MotionDetector:
         except Exception as e:
             print(f"Failed to send Telegram message: {e}")
 
+    def send_status_message(self, headline):
+        """Source connect / lost messages (always sent, like before)."""
+        ip = self.get_local_ip()
+        port = self.port or 5000
+        self.send_telegram_message(
+            f"{headline}\n"
+            f"Host: {self.get_hostname()}\n"
+            f"IP: {ip}\n"
+            f"Web Interface: http://{ip}:{port}",
+            override=True
+        )
+
     def send_startup_message(self):
         host = self.get_hostname()
         ip = self.get_local_ip()
         port = self.port or 5000
-        if self.camera_ready:
-            message = (
-                f"🎥 Motion Detector Started\n"
-                f"Host: {host}\n"
-                f"IP: {ip}\n"
-                f"Web Interface: http://{ip}:{port}"
-            )
-            self.send_telegram_message(message, override=True)
-        else:
-            message = (
-                f"⚠️ Motion Detector Started — NO CAMERA DETECTED\n"
-                f"Host: {host}\n"
-                f"IP: {ip}\n"
-                f"Web Interface: http://{ip}:{port}\n"
-                f"Waiting for camera to be connected…"
-            )
-            self.send_telegram_message(message, override=True)
-            self._start_camera_watchdog()
-
-    # ------------------------------------------------------------------
-    # Camera / motion
-    # ------------------------------------------------------------------
-
-    def _rotate_frame(self, frame):
-        if self.rotation == 90:
-            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
-        elif self.rotation == 180:
-            return cv2.rotate(frame, cv2.ROTATE_180)
-        elif self.rotation == 270:
-            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        return frame
-    
-    def get_frame(self):
-        if not self.camera_ready or self.camera is None:
-            return None
-        ret, frame = self.camera.read()
-        if not ret:
-            self._read_fail_count += 1
-            if self._read_fail_count >= self._READ_FAIL_THRESHOLD:
-                with self._disconnect_lock:
-                    if self.camera_ready:  # recheck inside lock
-                        self._handle_camera_disconnect()
-            return None
-        self._read_fail_count = 0  # reset on any successful read
-        return self._rotate_frame(frame)
-
-    def _handle_camera_disconnect(self):
-        """Called once when a live camera stops responding. Sends alert and starts watchdog."""
-        if not self.camera_ready:
-            return  # already handled, avoid duplicate alerts
-        self.camera_ready = False
-        if self.camera is not None:
-            self.camera.release()
-            self.camera = None
-        print("Camera disconnected.")
-        ip = self.get_local_ip()
-        port = self.port or 5000
-        self.send_telegram_message(
-            f"🔌 Camera unplugged / lost!\n"
-            f"Host: {self.get_hostname()}\n"
+        lines = []
+        all_ok = True
+        for c in self.active_channels():
+            if c.camera_ready:
+                lines.append(f"🟢 {c.full_label()}")
+            else:
+                all_ok = False
+                lines.append(f"🔴 {c.full_label()} — {c.source_error}")
+        if self.dual:
+            lines.append(f"Recording mode: {self.recording_mode}")
+        title = ("🎥 Motion Detector Started" if all_ok
+                 else "⚠️ Motion Detector Started — SOURCE NOT AVAILABLE")
+        message = (
+            f"{title}\n" + "\n".join(lines) + "\n"
+            f"Host: {host}\n"
             f"IP: {ip}\n"
-            f"Web Interface: http://{ip}:{port}\n"
-            f"Waiting for camera to be reconnected…",
-            override=True
+            f"Web Interface: http://{ip}:{port}"
         )
-        self._start_camera_watchdog()
-
-    def _zone_roi(self, frame):
-        """Crop frame to the current motion zone."""
-        h, w = frame.shape[:2]
-        zx = int(self.motion_zone['x'] * w)
-        zy = int(self.motion_zone['y'] * h)
-        zw = int(self.motion_zone['w'] * w)
-        zh = int(self.motion_zone['h'] * h)
-        zx = max(0, min(zx, w - 1))
-        zy = max(0, min(zy, h - 1))
-        zw = max(1, min(zw, w - zx))
-        zh = max(1, min(zh, h - zy))
-        return frame[zy:zy+zh, zx:zx+zw], (zx, zy, zw, zh)
-
-    def detect_motion(self, frame):
-        roi, _ = self._zone_roi(frame)
-        # Freeze background learning while recording OR during post-recording cool-down
-        freeze = self.is_recording or (time.time() - self.recording_end_time < self._post_rec_freeze)
-        learning_rate = 0 if freeze else 0.05
-        fg_mask = self.background_subtractor.apply(roi, learningRate=learning_rate)
-        _, fg_mask = cv2.threshold(fg_mask, self.threshold, 255, cv2.THRESH_BINARY)
-        fg_mask = cv2.morphologyEx(
-            fg_mask,
-            cv2.MORPH_OPEN,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        )
-        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for c in contours:
-            if cv2.contourArea(c) > self.min_area:
-                return True, fg_mask
-        return False, fg_mask
-
-    def record_video(self):
-        if self.is_recording:
-            return
-        self.is_recording = True
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = os.path.join(self.recordings_path, f"motion_{timestamp}.mp4")
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        fps = int(self.config['camera']['fps'])
-        out = cv2.VideoWriter(filename, fourcc, fps, (self.frame_width, self.frame_height))
-        start_time = time.time()
-        print(f"Recording started: {filename}")
-        try:
-            while time.time() - start_time < self.recording_duration:
-                t0 = time.time()
-                frame = self.get_frame()
-                if frame is not None:
-                    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    cv2.putText(frame, ts, (10, self.frame_height - 40),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-                    out.write(frame)
-                elapsed = time.time() - t0
-                time.sleep(max(0, (1.0 / fps) - elapsed))
-        finally:
-            out.release()
-            self.is_recording = False
-            self.recording_end_time = time.time()
-            # Fresh background model so stale state doesn't trigger immediately
-            self.background_subtractor = cv2.createBackgroundSubtractorMOG2()
-            self._motion_frame_count = 0
-        print(f"Recording completed: {filename}")
-        self.send_telegram_message(f"📹 Motion detected! Recording saved: {timestamp}")
-
-    def start_motion_detection(self):
-        def motion_loop():
-            while True:
-                if not self.camera_ready:
-                    self._motion_frame_count = 0
-                    time.sleep(1)
-                    continue
-                frame = self.get_frame()
-                if frame is not None:
-                    motion_detected, _ = self.detect_motion(frame)
-                    if motion_detected and not self.is_recording:
-                        self._motion_frame_count += 1
-                        if self._motion_frame_count >= self._MOTION_DEBOUNCE:
-                            current_time = time.time()
-                            if current_time - self.last_motion_time > 5:
-                                self._motion_frame_count = 0
-                                self.last_motion_time = current_time
-                                threading.Thread(target=self.record_video, daemon=True).start()
-                    else:
-                        self._motion_frame_count = 0
-                time.sleep(0.1)
-        threading.Thread(target=motion_loop, daemon=True).start()
+        if not all_ok:
+            message += "\nWaiting for the source to become available…"
+        self.send_telegram_message(message, override=True)
+        for c in self.active_channels():
+            if not c.camera_ready:
+                c.start_watchdog()
 
     # ------------------------------------------------------------------
     # Storage
@@ -397,95 +665,14 @@ class MotionDetector:
                     'created': created.strftime('%Y-%m-%d %H:%M:%S'),
                     'created_ts': os.path.getctime(filepath),
                 })
+        for r in recs:
+            m = re.search(r'_src(\d)\.mp4$', r['filename'])
+            r['source'] = int(m.group(1)) if m else 1
         recs.sort(key=lambda x: x['created_ts'], reverse=True)
         # Remove internal sort key before returning
         for r in recs:
             del r['created_ts']
         return recs
-
-    # ------------------------------------------------------------------
-    # Streaming
-    # ------------------------------------------------------------------
-
-    def generate_frames(self):
-        while True:
-            frame = self.get_frame()
-            if frame is None:
-                time.sleep(0.1)
-                continue
-
-            motion_detected, _ = self.detect_motion(frame)
-
-            fh, fw = frame.shape[:2]
-            zx = int(self.motion_zone['x'] * fw)
-            zy = int(self.motion_zone['y'] * fh)
-            zw = int(self.motion_zone['w'] * fw)
-            zh = int(self.motion_zone['h'] * fh)
-            cv2.rectangle(frame, (zx, zy), (zx + zw, zy + zh), (255, 165, 0), 2)
-
-            status = "RECORDING" if self.is_recording else "MONITORING"
-            color = (0, 0, 255) if self.is_recording else (0, 255, 0)
-            cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
-
-            if motion_detected:
-                cv2.putText(frame, "MOTION DETECTED", (10, 70),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-
-            alert_text = "ALERTS: ON" if self.alerts_enabled else "ALERTS: OFF"
-            alert_color = (0, 255, 100) if self.alerts_enabled else (0, 100, 255)
-            cv2.putText(frame, alert_text, (10, fh - 15),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, alert_color, 2)
-
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            cv2.putText(frame, timestamp, (10, fh - 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
-            ret, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
-            if not ret:
-                time.sleep(0.05)
-                continue
-
-            frame_bytes = buffer.tobytes()
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n'
-                   b'Content-Length: ' + str(len(frame_bytes)).encode() + b'\r\n'
-                   b'\r\n' +
-                   frame_bytes +
-                   b'\r\n')
-            time.sleep(0.05)
-
-    def get_jpg_frame(self):
-        frame = self.get_frame()
-        if frame is None:
-            return None
-
-        motion_detected, _ = self.detect_motion(frame)
-        fh, fw = frame.shape[:2]
-        zx = int(self.motion_zone['x'] * fw)
-        zy = int(self.motion_zone['y'] * fh)
-        zw = int(self.motion_zone['w'] * fw)
-        zh = int(self.motion_zone['h'] * fh)
-        cv2.rectangle(frame, (zx, zy), (zx + zw, zy + zh), (255, 165, 0), 2)
-
-        status = "RECORDING" if self.is_recording else "MONITORING"
-        color = (0, 0, 255) if self.is_recording else (0, 255, 0)
-        cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
-
-        if motion_detected:
-            cv2.putText(frame, "MOTION DETECTED", (10, 70),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-
-        alert_text = "ALERTS: ON" if self.alerts_enabled else "ALERTS: OFF"
-        alert_color = (0, 255, 100) if self.alerts_enabled else (0, 100, 255)
-        cv2.putText(frame, alert_text, (10, fh - 15),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, alert_color, 2)
-
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cv2.putText(frame, timestamp, (10, fh - 40),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
-        ret, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        return buffer.tobytes() if ret else None
 
 
 # Initialize
@@ -503,6 +690,26 @@ def safe_path(filename):
     return path
 
 
+def requested_channel(data=None):
+    """Source slot from ?src= or a JSON 'src' field (default 1)."""
+    raw = (data or {}).get('src', request.args.get('src', 1))
+    try:
+        slot = int(raw)
+    except (TypeError, ValueError):
+        slot = 0
+    ch = detector.channel(slot)
+    if ch is None:
+        raise ValueError('src must be 1 or 2')
+    return ch
+
+
+NO_CACHE = {
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    'Pragma': 'no-cache',
+    'Expires': '0',
+}
+
+
 # ==================================================================
 # Routes – UI pages
 # ==================================================================
@@ -515,33 +722,37 @@ def index():
 def telegram_page():
     return render_template('telegram.html')
 
+@app.route('/source')
+def source_page():
+    return render_template('source.html')
+
 
 # ==================================================================
-# Routes – Live feed
+# Routes – Live feed   (?src=1 or ?src=2, default 1)
 # ==================================================================
 
 @app.route('/video_feed')
 def video_feed():
+    try:
+        ch = requested_channel()
+    except ValueError as e:
+        return str(e), 400
     return Response(
-        detector.generate_frames(),
+        ch.generate_frames(),
         mimetype='multipart/x-mixed-replace; boundary=frame',
-        headers={
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Pragma': 'no-cache',
-            'Expires': '0',
-        }
+        headers=NO_CACHE,
     )
 
 @app.route('/snapshot')
 def snapshot():
-    frame = detector.get_jpg_frame()
+    try:
+        ch = requested_channel()
+    except ValueError as e:
+        return str(e), 400
+    frame = ch.annotated_jpeg(70)
     if frame is None:
         return "No frame", 500
-    return Response(frame, mimetype='image/jpeg', headers={
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        'Pragma': 'no-cache',
-        'Expires': '0',
-    })
+    return Response(frame, mimetype='image/jpeg', headers=NO_CACHE)
 
 
 # ==================================================================
@@ -550,13 +761,20 @@ def snapshot():
 
 @app.route('/status')
 def status():
+    ch1 = detector.channel(1)
     return jsonify({
         'is_recording': detector.is_recording,
         'storage_usage': round(detector.get_storage_usage(), 2),
         'recordings_count': len([f for f in os.listdir(detector.recordings_path) if f.endswith('.mp4')]),
         'alerts_enabled': detector.alerts_enabled,
-        'motion_zone': detector.motion_zone,
-        'camera_ready': detector.camera_ready,
+        'recording_mode': detector.recording_mode,
+        'dual': detector.dual,
+        'sources': [c.status() for c in detector.channels.values()],
+        # Source 1 fields kept at top level for existing clients
+        'motion_zone': ch1.motion_zone,
+        'camera_ready': ch1.camera_ready,
+        'source': ch1.source_label(),
+        'source_error': ch1.source_error,
     })
 
 @app.route('/settings')
@@ -565,7 +783,9 @@ def get_settings():
         'threshold': detector.threshold,
         'min_area': detector.min_area,
         'recording_duration': detector.recording_duration,
-        'rotation': detector.rotation,
+        'recording_mode': detector.recording_mode,
+        'rotation': detector.channel(1).rotation,
+        'rotations': {c.slot: c.rotation for c in detector.channels.values()},
     })
 
 @app.route('/network_info')
@@ -577,16 +797,17 @@ def network_info():
 
 @app.route('/save_zone', methods=['POST'])
 def save_zone():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     try:
+        ch = requested_channel(data)
         x = float(data['x'])
         y = float(data['y'])
         w = float(data['w'])
         h = float(data['h'])
         if not (0 <= x < 1 and 0 <= y < 1 and 0 < w <= 1 and 0 < h <= 1):
             raise ValueError("Values out of range")
-        detector.save_motion_zone(x, y, w, h)
-        return jsonify({'success': True, 'motion_zone': detector.motion_zone})
+        detector.save_motion_zone(ch, x, y, w, h)
+        return jsonify({'success': True, 'src': ch.slot, 'motion_zone': ch.motion_zone})
     except (KeyError, ValueError, TypeError) as e:
         return jsonify({'success': False, 'error': str(e)}), 400
 
@@ -602,7 +823,7 @@ def toggle_alerts():
 
 @app.route('/update_settings', methods=['POST'])
 def update_settings():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     errors = {}
     updated = {}
 
@@ -642,6 +863,14 @@ def update_settings():
         except (ValueError, TypeError) as e:
             errors['recording_duration'] = str(e)
 
+    if 'recording_mode' in data:
+        val = str(data['recording_mode']).strip().lower()
+        if val in RECORDING_MODES:
+            detector.set_recording_mode(val)
+            updated['recording_mode'] = val
+        else:
+            errors['recording_mode'] = "Must be 'sync' or 'async'"
+
     if updated:
         detector.save_config()
 
@@ -651,22 +880,21 @@ def update_settings():
 
 @app.route('/set_rotation', methods=['POST'])
 def set_rotation():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     try:
+        ch = requested_channel(data)
         val = int(data['rotation'])
         if val not in (0, 90, 180, 270):
             raise ValueError("Must be 0, 90, 180, or 270")
-        detector.rotation = val
-        detector._ensure_section('camera')
-        detector.config.set('camera', 'rotation', str(val))
+        if ch.is_recording:
+            raise ValueError("Wait for the current recording to finish")
+        ch.rotation = val
+        detector._ensure_section(ch.cam_section)
+        detector.config.set(ch.cam_section, 'rotation', str(val))
         detector.save_config()
-        base_w = int(detector.config['camera']['width'])
-        base_h = int(detector.config['camera']['height'])
-        if val in (90, 270):
-            detector.frame_width, detector.frame_height = base_h, base_w
-        else:
-            detector.frame_width, detector.frame_height = base_w, base_h
-        return jsonify({'success': True, 'rotation': val})
+        ch._update_frame_size()
+        ch.reset_background()
+        return jsonify({'success': True, 'src': ch.slot, 'rotation': val})
     except (KeyError, ValueError, TypeError) as e:
         return jsonify({'success': False, 'error': str(e)}), 400
 
@@ -707,6 +935,113 @@ def update_telegram():
     if not updated:
         return jsonify({'success': False, 'error': 'No valid fields provided'}), 400
     return jsonify({'success': True, 'updated': updated})
+
+@app.route('/api/source')
+def api_get_source():
+    """Settings and state of both sources, plus the recording mode."""
+    out = []
+    for c in detector.channels.values():
+        d = source_settings(detector.config, c.slot)
+        d.update({
+            'label': c.source_label(),
+            'camera_ready': c.camera_ready,
+            'error': c.source_error if c.enabled else None,
+        })
+        out.append(d)
+    return jsonify({
+        'sources': out,
+        'recording_mode': detector.recording_mode,
+        'devices': list_video_devices(),
+    })
+
+@app.route('/api/source', methods=['POST'])
+def api_set_source():
+    """
+    Change one source. Body: src (1 or 2, default 1), source ('usb'/'vnc'),
+    device, vnc_host, vnc_port, vnc_password, clear_vnc_password, vnc_fps,
+    and for source 2 'enabled' (true/false). 'recording_mode' may be sent too.
+    """
+    data = request.get_json(silent=True) or {}
+    new = {}
+    try:
+        ch = requested_channel(data)
+        cam, vnc = sections(ch.slot)
+
+        if 'recording_mode' in data:
+            mode = str(data['recording_mode']).strip().lower()
+            if mode not in RECORDING_MODES:
+                raise ValueError("recording_mode must be 'sync' or 'async'")
+        else:
+            mode = None
+
+        if 'enabled' in data:
+            if ch.slot == 1 and not data['enabled']:
+                raise ValueError('Source 1 cannot be switched off')
+            if ch.slot != 1:
+                new['enabled'] = bool(data['enabled'])
+
+        if 'source' in data:
+            source = str(data['source']).strip().lower()
+            if source not in SOURCE_TYPES:
+                raise ValueError("source must be 'usb' or 'vnc'")
+            new['source'] = source
+        source = new.get('source', source_settings(detector.config, ch.slot)['source'])
+
+        if 'device' in data:
+            dev = str(data['device']).strip()
+            if not dev or '\n' in dev:
+                raise ValueError('device cannot be empty')
+            new['device'] = dev
+        if 'vnc_host' in data:
+            host = str(data['vnc_host']).strip()
+            if any(c.isspace() for c in host):
+                raise ValueError('VNC host must not contain spaces')
+            new['vnc_host'] = host
+        if 'vnc_port' in data:
+            port = int(data['vnc_port'])
+            if not 1 <= port <= 65535:
+                raise ValueError('VNC port must be 1-65535')
+            new['vnc_port'] = port
+        if 'vnc_fps' in data:
+            fps = float(data['vnc_fps'])
+            if not 0.5 <= fps <= 30:
+                raise ValueError('VNC fps must be 0.5-30')
+            new['vnc_fps'] = fps
+        if data.get('vnc_password') not in (None, ''):
+            pw = str(data['vnc_password'])
+            if '\n' in pw:
+                raise ValueError('Invalid password')
+            new['vnc_password'] = pw
+        if data.get('clear_vnc_password'):
+            new['vnc_password'] = ''
+
+        will_be_enabled = new.get('enabled', ch.enabled)
+        if will_be_enabled and source == 'vnc' and not new.get(
+                'vnc_host', detector.config.get(vnc, 'host', fallback='')):
+            raise ValueError('VNC host is required')
+        if will_be_enabled and source == 'usb':
+            other = detector.channel(2 if ch.slot == 1 else 1)
+            other_s = source_settings(detector.config, other.slot)
+            dev = new.get('device', source_settings(detector.config, ch.slot)['device'])
+            if other.enabled and other_s['source'] == 'usb' and other_s['device'] == dev:
+                raise ValueError(f'Device {dev} is already used by source {other.slot}')
+    except (ValueError, TypeError) as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+
+    if mode:
+        detector.set_recording_mode(mode)
+        detector.save_config()
+
+    ok, err = detector.update_source(ch.slot, new) if new else (ch.camera_ready or not ch.enabled, ch.source_error)
+    return jsonify({
+        'success': ok,
+        'src': ch.slot,
+        'enabled': ch.enabled,
+        'label': ch.source_label(),
+        'recording_mode': detector.recording_mode,
+        'error': err,
+        'saved': True,
+    }), (200 if ok else 502)
 
 @app.route('/test_telegram', methods=['POST'])
 def test_telegram():

@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Video Source</title>
+
+<style>
+  body {
+    background:#111;
+    color:#eee;
+    font-family:'Segoe UI',sans-serif;
+    padding:20px;
+  }
+
+  .panel {
+    max-width:420px;
+    margin:auto;
+    background:#1c1c1c;
+    border:1px solid #333;
+    border-radius:8px;
+    padding:16px;
+  }
+
+  h1 { font-size:1.1rem; color:#0af; margin-bottom:16px; }
+
+  .field-group { margin-bottom:12px; }
+  .field-label {
+    font-size:.7rem;
+    color:#888;
+    text-transform:uppercase;
+    margin-bottom:4px;
+  }
+  .hint { font-size:.72rem; color:#777; margin-top:4px; }
+
+  .src-input, select {
+    width:100%;
+    box-sizing:border-box;
+    background:#111;
+    border:1px solid #333;
+    border-radius:6px;
+    padding:8px;
+    color:#eee;
+    font-family:monospace;
+  }
+
+  .tabs { display:flex; gap:8px; margin-bottom:14px; }
+  .tab {
+    flex:1; padding:10px; border:1px solid #333; border-radius:6px;
+    background:#151515; color:#aaa; cursor:pointer; text-align:center; font-weight:600;
+  }
+  .tab.active { background:#0af; color:#111; border-color:#0af; }
+
+  .row { display:flex; gap:8px; }
+  .row > .field-group { flex:1; }
+
+  .current {
+    font-size:.8rem; padding:8px; border-radius:6px; background:#151515;
+    border:1px solid #333; margin-bottom:14px; word-break:break-all;
+  }
+
+  button {
+    width:100%;
+    padding:10px;
+    margin-top:8px;
+    border:none;
+    border-radius:6px;
+    cursor:pointer;
+    font-weight:600;
+  }
+
+  #saveBtn { background:#0a0; color:#fff; }
+  #saveBtn:disabled { opacity:.5; cursor:wait; }
+  #feedback { margin-top:8px; font-size:.8rem; white-space:pre-wrap; }
+
+  .back { margin-top:12px; background:#0af; color:#111; }
+  .hidden { display:none; }
+  .slot-tabs { display:flex; gap:6px; margin-bottom:12px; border-bottom:1px solid #333; padding-bottom:10px; }
+  .slot-tab {
+    flex:1; padding:8px; border-radius:6px; background:#151515; border:1px solid #333;
+    color:#aaa; cursor:pointer; text-align:center; font-weight:600; font-size:.85rem;
+  }
+  .slot-tab.active { background:#222; color:#0af; border-color:#0af; }
+  .enable-row {
+    display:flex; align-items:center; gap:8px; margin-bottom:12px; font-size:.85rem;
+    padding:8px; background:#151515; border:1px solid #333; border-radius:6px;
+  }
+  .mode-box { margin-top:16px; padding-top:12px; border-top:1px solid #333; }
+  .mode-opt { display:flex; gap:8px; align-items:flex-start; font-size:.82rem; margin:6px 0; cursor:pointer; }
+  .mode-opt small { color:#777; display:block; }
+  #modeBtn { background:#444; color:#eee; }
+  label.check { font-size:.75rem; color:#aaa; display:flex; gap:6px; align-items:center; margin-top:6px; }
+</style>
+</head>
+
+<body>
+
+<div class="panel">
+  <h1>🎥 Video Source</h1>
+
+  <div class="slot-tabs">
+    <div class="slot-tab active" data-slot="1">Source 1<span id="slotDot1"></span></div>
+    <div class="slot-tab" data-slot="2">Source 2<span id="slotDot2"></span></div>
+  </div>
+
+  <div class="current" id="current">Loading…</div>
+
+  <label class="enable-row hidden" id="enableRow">
+    <input type="checkbox" id="enabled2"> Use a second source
+  </label>
+
+  <div id="slotFields">
+  <div class="tabs">
+    <div class="tab" data-src="usb">📷 USB camera</div>
+    <div class="tab" data-src="vnc">🖥️ VNC screen</div>
+  </div>
+
+  <!-- USB -->
+  <div id="usbFields">
+    <div class="field-group">
+      <div class="field-label">Device</div>
+      <select id="deviceSelect"></select>
+      <input type="text" id="deviceInput" class="src-input" style="margin-top:6px;"
+             placeholder="0, 1, /dev/video2 …">
+      <div class="hint">Pick a detected device or type an index / path. The
+        <code>/dev/v4l/by-id/…</code> names stay the same after a reboot or re-plug.</div>
+    </div>
+  </div>
+
+  <!-- VNC -->
+  <div id="vncFields" class="hidden">
+    <div class="row">
+      <div class="field-group" style="flex:2">
+        <div class="field-label">Host</div>
+        <input type="text" id="vncHost" class="src-input" placeholder="192.168.1.50">
+      </div>
+      <div class="field-group">
+        <div class="field-label">Port</div>
+        <input type="number" id="vncPort" class="src-input" min="1" max="65535" value="5900">
+      </div>
+    </div>
+    <div class="field-group">
+      <div class="field-label">Password</div>
+      <input type="password" id="vncPassword" class="src-input" placeholder="leave blank to keep">
+      <label class="check"><input type="checkbox" id="clearPw"> No password (clear the saved one)</label>
+      <div class="hint" id="pwHint"></div>
+    </div>
+    <div class="field-group">
+      <div class="field-label">Screen updates per second</div>
+      <input type="number" id="vncFps" class="src-input" min="0.5" max="30" step="0.5" value="5">
+      <div class="hint">Display :1 is usually port 5901. The server must allow
+        "VNC password" (or no) authentication. View only: no mouse or keyboard is sent.</div>
+    </div>
+  </div>
+
+  </div>
+
+  <button id="saveBtn">💾 Save &amp; Connect</button>
+  <div id="feedback"></div>
+
+  <div class="mode-box" id="modeBox">
+    <div class="field-label">Recording mode (when both sources are on)</div>
+    <label class="mode-opt"><input type="radio" name="mode" value="async">
+      <span>Asynchronous<small>Each source records only when it sees motion.</small></span></label>
+    <label class="mode-opt"><input type="radio" name="mode" value="sync">
+      <span>Synchronous<small>Motion on either source records both at the same time
+        (two files with the same timestamp, <code>_src1</code> / <code>_src2</code>).</small></span></label>
+    <button id="modeBtn">💾 Save Mode</button>
+    <div id="modeFeedback" style="margin-top:6px;font-size:.8rem;"></div>
+  </div>
+
+  <button class="back" onclick="location.href='/'">← Back to Dashboard</button>
+</div>
+
+<script>
+let slot = 1;            // source being edited
+let source = 'usb';      // its type
+let state = null;        // GET /api/source
+
+const $ = id => document.getElementById(id);
+
+function setFeedback(msg, color, el = 'feedback') {
+  $(el).style.color = color;
+  $(el).textContent = msg;
+}
+
+function selectTab(src) {
+  source = src;
+  document.querySelectorAll('.tab').forEach(t =>
+    t.classList.toggle('active', t.dataset.src === src));
+  $('usbFields').classList.toggle('hidden', src !== 'usb');
+  $('vncFields').classList.toggle('hidden', src !== 'vnc');
+}
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => selectTab(t.dataset.src));
+
+function cur() { return state.sources.find(s => s.slot === slot); }
+
+function refreshEnabledView() {
+  const off = slot === 2 && !$('enabled2').checked;
+  $('slotFields').style.opacity = off ? .4 : 1;
+  $('slotFields').style.pointerEvents = off ? 'none' : '';
+}
+$('enabled2').onchange = refreshEnabledView;
+
+function showSlot() {
+  const d = cur();
+  document.querySelectorAll('.slot-tab').forEach(t =>
+    t.classList.toggle('active', +t.dataset.slot === slot));
+  const el = $('current');
+  el.style.whiteSpace = 'pre-wrap';
+  el.textContent = !d.enabled ? '⚪ Off' :
+    (d.camera_ready ? '🟢 In use: ' : '🔴 Not available: ') + d.label + (d.error ? '\n' + d.error : '');
+
+  $('enableRow').classList.toggle('hidden', slot !== 2);
+  $('enabled2').checked = d.enabled;
+  selectTab(d.source === 'vnc' ? 'vnc' : 'usb');
+  $('deviceSelect').value = '';
+  $('deviceInput').value = d.device;
+  $('vncHost').value = d.vnc_host || '';
+  $('vncPort').value = d.vnc_port || 5900;
+  $('vncFps').value  = d.vnc_fps || 5;
+  $('vncPassword').value = '';
+  $('clearPw').checked = false;
+  $('pwHint').textContent = d.vnc_has_password ? 'A password is saved.' : 'No password saved.';
+  refreshEnabledView();
+}
+
+document.querySelectorAll('.slot-tab').forEach(t => t.onclick = () => {
+  slot = +t.dataset.slot; setFeedback('', '#888'); showSlot();
+});
+
+async function load() {
+  const res = await fetch('/api/source');
+  state = await res.json();
+
+  state.sources.forEach(s => {
+    $('slotDot' + s.slot).textContent = !s.enabled ? '' : s.camera_ready ? ' 🟢' : ' 🔴';
+  });
+
+  const sel = $('deviceSelect');
+  sel.innerHTML = '';
+  const opt0 = new Option('— detected devices —', '');
+  sel.add(opt0);
+  (state.devices || []).forEach(dev => sel.add(new Option(dev.label, dev.device)));
+  if (!state.devices || !state.devices.length) opt0.text = '— no devices detected —';
+  sel.onchange = () => { if (sel.value) $('deviceInput').value = sel.value; };
+
+  document.querySelectorAll('input[name=mode]').forEach(r =>
+    r.checked = r.value === state.recording_mode);
+  showSlot();
+}
+
+$('saveBtn').onclick = async () => {
+  const payload = { src: slot };
+  if (slot === 2) payload.enabled = $('enabled2').checked;
+  const active = slot === 1 || payload.enabled;
+
+  if (active) {
+    payload.source = source;
+    if (source === 'usb') {
+      payload.device = $('deviceInput').value.trim();
+      if (!payload.device) { setFeedback('Enter a device.', '#f44'); return; }
+    } else {
+      payload.vnc_host = $('vncHost').value.trim();
+      payload.vnc_port = $('vncPort').value;
+      payload.vnc_fps  = $('vncFps').value;
+      const pw = $('vncPassword').value;
+      if (pw) payload.vnc_password = pw;
+      if ($('clearPw').checked) payload.clear_vnc_password = true;
+      if (!payload.vnc_host) { setFeedback('Enter the VNC host.', '#f44'); return; }
+    }
+  }
+
+  const btn = $('saveBtn');
+  btn.disabled = true;
+  setFeedback(active ? 'Connecting… (up to ~20 s for VNC)' : 'Saving…', '#888');
+  try {
+    const res = await fetch('/api/source', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.success) {
+      setFeedback(data.enabled ? '✔ Connected: ' + data.label : '✔ Source 2 switched off', '#0a0');
+    } else if (data.saved) {
+      setFeedback('Saved, but could not connect: ' + (data.error || 'unknown error') +
+                  '\nIt will keep retrying every 5 s.', '#fa0');
+    } else {
+      setFeedback('✗ ' + (data.error || 'Error'), '#f44');
+    }
+    await load();
+  } catch {
+    setFeedback('✗ Network error', '#f44');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('modeBtn').onclick = async () => {
+  const r = document.querySelector('input[name=mode]:checked');
+  if (!r) return;
+  setFeedback('Saving…', '#888', 'modeFeedback');
+  try {
+    const res = await fetch('/update_settings', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ recording_mode: r.value })
+    });
+    const data = await res.json();
+    setFeedback(data.success ? '✔ Mode saved: ' + r.value : '✗ Error', data.success ? '#0a0' : '#f44', 'modeFeedback');
+  } catch {
+    setFeedback('✗ Network error', '#f44', 'modeFeedback');
+  }
+};
+
+load();
+</script>
+
+</body>
+</html>

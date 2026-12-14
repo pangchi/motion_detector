@@ -191,6 +191,21 @@
   .pg-bar button:disabled { opacity: 0.3; cursor: not-allowed; }
   .pg-info { flex: 1; text-align: center; }
 
+  /* source tabs */
+  .src-tabs { display: none; gap: 6px; margin-bottom: 8px; }
+  .src-tabs.show { display: flex; }
+  .src-tab {
+    width: auto; margin: 0; padding: 5px 14px; font-size: .8rem; font-weight: 600;
+    background: #2a2a2a; color: #aaa; border: 1px solid #444; border-radius: 5px;
+  }
+  .src-tab.active { background: #0af; color: #111; border-color: #0af; }
+  .src-tab .dot { font-size: .7rem; margin-left: 4px; }
+  .src-badge { font-size: .68rem; color: #0af; margin-left: 4px; }
+  select.mode-select {
+    width: 100%; background: #111; color: #eee; border: 1px solid #333;
+    border-radius: 6px; padding: 6px;
+  }
+
   /* active row highlight */
   #recTable tr.active-row td { background: rgba(0,170,255,0.07); }
 </style>
@@ -203,9 +218,13 @@
 
   <!-- Video + canvas overlay -->
   <div class="panel video-panel">
+    <div class="src-tabs" id="srcTabs">
+      <button class="src-tab active" data-src="1">Source 1<span class="dot" id="dot1"></span></button>
+      <button class="src-tab" data-src="2">Source 2<span class="dot" id="dot2"></span></button>
+    </div>
     <div class="video-wrapper" id="videoWrapper">
       <img id="stream"
-        src="/video_feed"
+        src="/video_feed?src=1"
         alt="Live feed"
         style="display: block; max-width: 100%; border-radius: 4px; image-rendering: -webkit-optimize-contrast;"
         crossorigin="anonymous">
@@ -248,12 +267,20 @@
       <div class="field-desc">How long to record after motion is detected (5–600s).</div>
     </div>
 
+    <div class="field-group" id="modeGroup" style="display:none;">
+      <div class="field-label">Recording Mode (two sources)</div>
+      <select id="modeSelect" class="mode-select">
+        <option value="async">Async: each on its own motion</option>
+        <option value="sync">Sync: both record together</option>
+      </select>
+    </div>
+
     <button id="saveSettingsBtn">💾 Save Settings</button>
     <div id="settingsFeedback" class="hint"></div>
 
     <hr class="divider">
 
-    <h2 style="font-size:.9rem;color:#888;margin-bottom:4px;">Motion Zone</h2>
+    <h2 style="font-size:.9rem;color:#888;margin-bottom:4px;">Motion Zone<span class="src-badge" id="zoneSrcBadge"></span></h2>
     <button id="saveZoneBtn">💾 Save Zone</button>
     <button id="resetZoneBtn">↺ Reset Zone</button>
 
@@ -284,6 +311,11 @@
     </div>
 
     <div class="stat-box">
+      <div class="stat-label">Source</div>
+      <div class="stat-value" id="sourceText" style="font-size:0.85rem;word-break:break-all;">—</div>
+    </div>
+
+    <div class="stat-box">
       <div class="stat-label">Storage</div>
       <div class="stat-value" id="storageText">—</div>
     </div>
@@ -300,6 +332,7 @@
 
     <button id="alertBtn">🔔 Alerts: ON</button>
     <hr class="divider">
+    <button onclick="location.href='/source'">🎥 Video Source</button>
     <button onclick="location.href='/telegram'">⚙️ Telegram Settings</button>
 
   </div>
@@ -361,6 +394,8 @@ const img     = document.getElementById('stream');
 const canvas  = document.getElementById('zoneCanvas');
 const ctx     = canvas.getContext('2d');
 
+let curSrc = 1;          // source shown in the live view / edited by zone & rotate
+let srcState = {};       // slot -> status from /status
 let zone  = { x: 0, y: 0, w: 1, h: 1 };
 let pZone = { x: 0, y: 0, w: 0, h: 0 };
 let dragMode = null, dragStart = null, origZone = null;
@@ -480,9 +515,12 @@ document.getElementById('saveZoneBtn').addEventListener('click', async () => {
   fb.style.color = '#888'; fb.textContent = 'Saving…';
   try {
     const res  = await fetch('/save_zone', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(zone) });
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...zone, src: curSrc }) });
     const data = await res.json();
-    if (data.success) { fb.style.color = '#0a0'; fb.textContent = '✔ Zone saved'; }
+    if (data.success) {
+      fb.style.color = '#0a0'; fb.textContent = '✔ Zone saved';
+      if (srcState[curSrc]) srcState[curSrc].motion_zone = data.motion_zone;
+    }
     else              { fb.style.color = '#f44'; fb.textContent = 'Error: ' + data.error; }
   } catch { fb.style.color = '#f44'; fb.textContent = 'Network error'; }
   setTimeout(() => fb.textContent = '', 3000);
@@ -490,7 +528,8 @@ document.getElementById('saveZoneBtn').addEventListener('click', async () => {
 document.getElementById('resetZoneBtn').addEventListener('click', async () => {
   zone = { x: 0, y: 0, w: 1, h: 1 }; pZone = normToPixel(zone); drawZone();
   await fetch('/save_zone', { method: 'POST',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(zone) });
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...zone, src: curSrc }) });
+  if (srcState[curSrc]) srcState[curSrc].motion_zone = { ...zone };
   const fb = document.getElementById('zoneFeedback');
   fb.style.color = '#0af'; fb.textContent = '↺ Zone reset to full frame';
   setTimeout(() => fb.textContent = '', 3000);
@@ -508,12 +547,13 @@ document.getElementById('rotateBtn').addEventListener('click', async () => {
   fb.style.color = '#888'; fb.textContent = 'Applying rotation…';
   try {
     const res  = await fetch('/set_rotation', { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rotation: deg }) });
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ rotation: deg, src: curSrc }) });
     const data = await res.json();
     if (data.success) {
       document.getElementById('rotateBtn').textContent = `🔄 Rotate: ${deg}°`;
       fb.style.color = '#0a0'; fb.textContent = `✔ Rotation set to ${deg}°`;
-      img.src = '/video_feed?' + Date.now();
+      if (srcState[curSrc]) srcState[curSrc].rotation = deg;
+      img.src = feedUrl();
     } else {
       rotIndex = (rotIndex + ROTATIONS.length - 1) % ROTATIONS.length;
       fb.style.color = '#f44'; fb.textContent = 'Error: ' + data.error;
@@ -550,13 +590,67 @@ async function pollStatus() {
       data.is_recording ? '🔴 Recording' : '🟢 Monitoring';
     document.getElementById('storageText').textContent = data.storage_usage + '%';
     document.getElementById('recCount').textContent    = data.recordings_count;
-    updateAlertBtn(data.alerts_enabled);
-    if (!window._zoneSynced && data.motion_zone) {
-      zone = data.motion_zone; pZone = normToPixel(zone); drawZone();
-      window._zoneSynced = true;
+    const sources = data.sources || [{ slot: 1, enabled: true, camera_ready: data.camera_ready,
+      source: data.source, source_error: data.source_error, motion_zone: data.motion_zone,
+      is_recording: data.is_recording, rotation: 0 }];
+    const firstLoad = !Object.keys(srcState).length;
+    sources.forEach(s => {
+      const prev = srcState[s.slot];
+      srcState[s.slot] = s;
+      // keep a zone the user is editing / just saved
+      if (prev && prev.motion_zone) s.motion_zone = prev.motion_zone;
+      const dot = document.getElementById('dot' + s.slot);
+      if (dot) dot.textContent = !s.enabled ? '' : s.is_recording ? '🔴' : s.camera_ready ? '🟢' : '⚠️';
+    });
+    const enabled = sources.filter(s => s.enabled);
+    const srcEl = document.getElementById('sourceText');
+    srcEl.textContent = enabled.map(s =>
+      (s.camera_ready ? '🟢 ' : '🔴 ') + (enabled.length > 1 ? s.slot + ': ' : '') + s.source).join('\n');
+    srcEl.style.whiteSpace = 'pre-line';
+    srcEl.title = enabled.map(s => s.source_error).filter(Boolean).join('\n');
+
+    const dual = !!data.dual;
+    document.getElementById('srcTabs').classList.toggle('show', dual);
+    document.getElementById('modeGroup').style.display = dual ? '' : 'none';
+    if (!dual && curSrc !== 1) selectSource(1);
+    if (dual) {
+      const recWho = sources.filter(s => s.is_recording).map(s => s.slot);
+      document.getElementById('statusText').textContent = recWho.length
+        ? '🔴 Recording ' + recWho.join(' + ') : '🟢 Monitoring';
     }
+    updateAlertBtn(data.alerts_enabled);
+    if (firstLoad) applySourceView();
   } catch(e) {}
 }
+
+// -----------------------------------------------------------------------
+// Source selection (live view, zone and rotation follow the chosen source)
+// -----------------------------------------------------------------------
+function feedUrl() { return `/video_feed?src=${curSrc}&t=${Date.now()}`; }
+
+function applySourceView() {
+  const s = srcState[curSrc];
+  if (s && s.motion_zone) { zone = { ...s.motion_zone }; pZone = normToPixel(zone); drawZone(); }
+  if (s && s.rotation !== undefined) {
+    const idx = ROTATIONS.indexOf(s.rotation);
+    if (idx !== -1) rotIndex = idx;
+    document.getElementById('rotateBtn').textContent = `🔄 Rotate: ${s.rotation}°`;
+  }
+  document.getElementById('zoneSrcBadge').textContent =
+    document.getElementById('srcTabs').classList.contains('show') ? ` · source ${curSrc}` : '';
+}
+
+function selectSource(slot) {
+  if (slot === curSrc) return;
+  curSrc = slot;
+  document.querySelectorAll('.src-tab').forEach(b =>
+    b.classList.toggle('active', +b.dataset.src === slot));
+  img.src = feedUrl();
+  applySourceView();
+}
+document.querySelectorAll('.src-tab').forEach(b =>
+  b.addEventListener('click', () => selectSource(+b.dataset.src)));
+
 
 // -----------------------------------------------------------------------
 // Detection settings
@@ -580,7 +674,8 @@ async function loadSettings() {
     document.getElementById('thresholdVal').textContent = data.threshold;
     document.getElementById('minAreaVal').textContent   = data.min_area;
     document.getElementById('durationVal').textContent  = data.recording_duration + 's';
-    if (data.rotation !== undefined) {
+    if (data.recording_mode) document.getElementById('modeSelect').value = data.recording_mode;
+    if (data.rotation !== undefined && curSrc === 1) {
       const idx = ROTATIONS.indexOf(data.rotation);
       if (idx !== -1) rotIndex = idx;
       document.getElementById('rotateBtn').textContent = `🔄 Rotate: ${data.rotation}°`;
@@ -597,6 +692,8 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
     min_area:           parseInt(document.getElementById('minAreaRange').value),
     recording_duration: parseInt(document.getElementById('durationRange').value),
   };
+  if (document.getElementById('modeGroup').style.display !== 'none')
+    payload.recording_mode = document.getElementById('modeSelect').value;
   try {
     const res  = await fetch('/update_settings', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -763,7 +860,7 @@ setInterval(pollStatus,      2000);
 setInterval(loadRecordings, 30000);
 
 img.addEventListener('error', () => {
-  setTimeout(() => { img.src = '/video_feed?' + Date.now(); }, 500);
+  setTimeout(() => { img.src = feedUrl(); }, 500);
 });
 </script>
 </body>

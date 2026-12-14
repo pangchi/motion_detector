@@ -93,7 +93,7 @@ fi
 if ls /dev/video* >/dev/null 2>&1; then
     info "Video devices found: $(ls /dev/video* | tr '\n' ' ')"
 else
-    warn "No /dev/video* device found. Plug in a USB webcam; the app waits and resumes when one appears."
+    warn "No /dev/video* device found. Plug in a USB webcam (the app waits and resumes when one appears), or choose a VNC screen at /source in the web UI."
 fi
 
 # ---------------------------------------------------------------- config.ini

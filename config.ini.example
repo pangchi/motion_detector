@@ -8,11 +8,44 @@ chat_id = YOUR_CHAT_ID
 alerts_enabled = false
 
 [camera]
+; where frames come from: usb (a camera) or vnc (a remote screen, see [vnc])
+; you can also change this in the web UI at /source
+source = usb
+; USB camera: an index (0, 1, ...) or a device path such as /dev/video2 or
+; /dev/v4l/by-id/usb-...-video-index0 (by-id names survive reboots/re-plugging)
+device = 0
+; recording size; VNC screens are scaled and letter-boxed to fit
 width = 640
 height = 480
 fps = 20
 ; 0, 90, 180 or 270
 rotation = 0
+
+[vnc]
+; only used when [camera] source = vnc
+host =
+; display :0 = 5900, :1 = 5901, ...
+port = 5900
+; VNC password (only the first 8 characters are used by VNC); blank = none
+password =
+; screen updates requested per second
+fps = 5
+
+[camera2]
+; optional second source, recorded alongside source 1
+; (or switch it on in the web UI at /source)
+enabled = false
+; usb or vnc, as for [camera]; size and fps come from [camera]
+source = usb
+device = 1
+rotation = 0
+
+[vnc2]
+; only used when [camera2] source = vnc
+host =
+port = 5900
+password =
+fps = 5
 
 [storage]
 recordings_path = recordings
@@ -26,6 +59,9 @@ recording_duration = 30
 threshold = 25
 ; minimum contour area in pixels
 min_area = 500
+; with two sources: async = each records on its own motion,
+; sync = motion on either source records both at the same time
+recording_mode = async
 ; motion zone, normalised 0.0-1.0 (set it by drawing in the web UI)
 zone_x = 0.0
 zone_y = 0.0
